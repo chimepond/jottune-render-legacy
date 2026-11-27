@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Nenad Micic
+# SPDX-License-Identifier: Apache-2.0
+
+"""Convert audio files and relay live audio through JotTune's PCM renderer."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import quote, urlsplit
+
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent
+PCM = ROOT / "build" / "jottune-pcm"
+ROUTES = {"stereo": 2, "binaural": 2, "amb1": 4, "amb3": 16, "surround714": 12}
+DEFAULT_GAIN = {"stereo": 55, "binaural": 8, "amb1": 30, "amb3": 30, "surround714": 55}
+MP3_RATES = (44100, 48000)
+MP3_BITRATES = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+
+
+def profile(value):
+    """Normalize the short Keys names to the native profile syntax."""
+    match = re.fullmatch(r"(keys|lin|tanh)([1-9][0-9]?)(-mirror)?", value)
+    if not match or not 5 <= int(match[2]) <= 90 or int(match[2]) % 5:
+        raise argparse.ArgumentTypeError(
+            "profile must be keysH, linH or tanhH, H = 5..90 in steps of 5, optionally -mirror"
+        )
+    return f"{'lin' if match[1] == 'keys' else match[1]}{match[2]}{match[3] or ''}"
+
+
+def gain(value):
+    amount = int(value)
+    if not 1 <= amount <= 100:
+        raise argparse.ArgumentTypeError("gain must be 1..100 percent")
+    return amount
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    convert = commands.add_parser("convert", help="write a new local MP3 or WAV")
+    stream = commands.add_parser("stream", help="relay to stdout or a local Icecast source mount")
+    convert.add_argument("input", help="local audio file")
+    convert.add_argument("output", help="new .mp3 or .wav file")
+    stream.add_argument("input", help="local audio, HTTP(S) stream, or - for encoded stdin")
+    stream.add_argument("output", help="- for stdout, or icecast://source@127.0.0.1:8000/mount")
+    stream.add_argument("--format", choices=("mp3", "pcm"), default="mp3",
+                        help="stdout format: MP3 or raw 48 kHz s16le PCM")
+    stream.add_argument("--realtime", action="store_true", help="pace a local file at playback rate")
+    for command in (convert, stream):
+        command.add_argument("--profile", type=profile, default="keys30",
+                             help="keys30 (lin30), other widths in steps of 5, or tanh profiles")
+        command.add_argument("--route", choices=ROUTES, default="stereo")
+        command.add_argument("--gain", type=gain,
+                             help="input gain in percent (default 55 stereo/surround, 8 binaural, 30 HOA)")
+        command.add_argument("--mp3-rate", type=int, choices=MP3_RATES, default=44100,
+                             help="MP3 sample rate (PCM processing is at 48 kHz)")
+        command.add_argument("--bitrate", type=int, choices=MP3_BITRATES, default=192,
+                             help="MP3 bitrate in kb/s")
+    return parser, parser.parse_args(argv)
+
+
+def decoder(ffmpeg, args):
+    cmd = ffmpeg + ["-xerror"]
+    location = args.input
+    remote = args.command == "stream" and location.startswith(("http://", "https://"))
+    if remote:
+        cmd += [
+            "-protocol_whitelist", "http,https,tls,tcp",
+            "-rw_timeout", "15000000",
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
+            "-reconnect_on_http_error", "429,5xx", "-reconnect_delay_max", "5",
+            "-reconnect_max_retries", "5", "-reconnect_delay_total_max", "15",
+            "-probesize", "32768", "-analyzeduration", "1000000",
+        ]
+        if location.startswith("https://"):
+            cmd += ["-tls_verify", "1"]
+    elif args.command == "stream" and location == "-":
+        cmd += ["-protocol_whitelist", "pipe"]
+        location = "pipe:0"
+    else:
+        path = Path(location).resolve(strict=True)
+        if not path.is_file():
+            raise ValueError("input must be a regular local audio file")
+        location = str(path)
+        cmd += ["-protocol_whitelist", "file"]
+        if getattr(args, "realtime", False):
+            cmd += ["-re"]
+    return cmd + [
+        "-i", location, "-map", "0:a:0", "-vn", "-sn", "-dn",
+        "-af", "aresample=48000:out_chlayout=stereo:center_mix_level=1:rematrix_maxval=1",
+        "-c:a", "pcm_s16le", "-f", "s16le", "-flush_packets", "1", "pipe:1",
+    ]
+
+
+def icecast_options(url):
+    target = urlsplit(url)
+    if (target.scheme != "icecast" or target.hostname not in ("127.0.0.1", "::1", "localhost")
+            or target.password is not None or target.query or target.fragment
+            or not re.fullmatch(r"/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.mp3", target.path)
+            or not target.port or not re.fullmatch(r"[a-zA-Z0-9_-]+", target.username or "source")):
+        raise ValueError("Icecast target must be a local host, explicit port and separate .mp3 mount")
+    password = os.environ.get("JOTTUNE_ICECAST_PASSWORD")
+    if not password:
+        raise ValueError("set JOTTUNE_ICECAST_PASSWORD for the destination mount")
+    encoded = quote(password, safe="")
+    if len(encoded) > 900:
+        raise ValueError("Icecast password is too long after URL encoding")
+    return ["-password", encoded, "-content_type", "audio/mpeg", "-rw_timeout", "15000000"]
+
+
+def encoder(ffmpeg, args, output, output_format, icecast):
+    # Explicitly suppress automatic speaker assignment for Ambisonic coefficients.
+    native_channels = 2 if args.route == "surround714" else ROUTES[args.route]
+    layout = "stereo" if native_channels == 2 else f"{native_channels}C"
+    cmd = ffmpeg + [
+        "-f", "s16le", "-ar", "48000", "-ch_layout", layout, "-guess_layout_max", "0",
+        "-i", "pipe:0", "-map", "0:a:0", "-map_metadata", "-1",
+    ]
+    if args.route == "surround714":
+        from surround_filter import FILTER
+        cmd += ["-af", FILTER]
+    elif args.route == "binaural":
+        # Keep headroom before the native FIRs, then raise the stereo monitor level.
+        cmd += ["-af", "volume=4,alimiter=limit=0.891:level=false:latency=true"]
+    if output_format == "mp3":
+        cmd += ["-c:a", "libmp3lame", "-ar", str(args.mp3_rate),
+                "-b:a", f"{args.bitrate}k", "-f", "mp3"]
+        if args.command == "stream":
+            cmd += ["-write_xing", "0", "-id3v2_version", "0"]
+    elif output_format == "wav":
+        cmd += ["-c:a", "pcm_s16le", "-f", "wav", "-rf64", "auto"]
+        if args.route in ("amb1", "amb3"):
+            cmd += ["-metadata", f"comment=Ambisonics order {args.route[-1]}; ACN/SN3D"]
+    else:
+        cmd += ["-c:a", "pcm_s16le", "-f", "s16le"]
+    cmd += ["-flush_packets", "1"]
+    if icecast:
+        cmd += icecast_options(output)
+    return cmd + ["-y", output]
+
+
+def run_pipeline(commands):
+    processes = []
+    upstream = None
+    child_env = dict(os.environ)
+    child_env.pop("JOTTUNE_ICECAST_PASSWORD", None)
+    child_env.pop("FFREPORT", None)
+    try:
+        for i, (label, command) in enumerate(commands):
+            child = subprocess.Popen(command, stdin=upstream,
+                                     stdout=subprocess.PIPE if i < len(commands) - 1 else None,
+                                     env=child_env)
+            processes.append((label, child))
+            if upstream is not None:
+                upstream.close()
+            upstream = child.stdout
+        while True:
+            statuses = [(label, process.poll()) for label, process in reversed(processes)]
+            for label, code in statuses:
+                if code not in (None, 0):
+                    raise RuntimeError(f"{label} failed (status {code})")
+            if all(code == 0 for _, code in statuses):
+                return
+            time.sleep(0.05)
+    finally:
+        if upstream is not None:
+            upstream.close()
+        for _, process in reversed(processes):
+            if process.poll() is None:
+                process.terminate()
+        for _, process in reversed(processes):
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def execute(args):
+    ffmpeg_path = shutil.which("ffmpeg")
+    if not ffmpeg_path:
+        raise RuntimeError("FFmpeg 8.x with libmp3lame is required")
+    if not PCM.is_file() or not os.access(PCM, os.X_OK):
+        raise RuntimeError(f"build the native filter with make -C {ROOT}")
+    ffmpeg = [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin"]
+    decode = decoder(ffmpeg, args)
+    native_route = "stereo" if args.route == "surround714" else args.route
+    spatialize = [str(PCM), args.profile, native_route, str(args.gain or DEFAULT_GAIN[args.route])]
+    if args.command == "stream":
+        icecast = args.output.startswith("icecast://")
+        if args.output != "-" and not icecast:
+            raise ValueError("stream output must be - or a local icecast:// mount")
+        if args.format == "mp3" and ROUTES[args.route] != 2:
+            raise ValueError("MP3 requires stereo or binaural; use --format pcm for multichannel")
+        if args.format == "pcm" and icecast:
+            raise ValueError("Icecast output requires MP3")
+        if icecast and args.input.startswith(("http://", "https://")):
+            source, target = urlsplit(args.input), urlsplit(args.output)
+            local = ("127.0.0.1", "::1", "localhost")
+            if source.hostname in local and source.port == target.port and source.path == target.path:
+                raise ValueError("use a different Icecast mount from the input source")
+        output = args.output if icecast else "pipe:1"
+        encode = encoder(ffmpeg, args, output, args.format, icecast)
+        run_pipeline([("decoder", decode), ("JotTune spatial filter", spatialize), ("encoder", encode)])
+        return
+
+    target = Path(args.output).absolute()
+    output_format = target.suffix.lower().lstrip(".")
+    if output_format not in ("wav", "mp3"):
+        raise ValueError("output extension must be .wav or .mp3")
+    if output_format == "mp3" and ROUTES[args.route] != 2:
+        raise ValueError("multichannel routes require a WAV output")
+    if os.path.lexists(target):
+        raise FileExistsError(f"output already exists: {target}")
+    with tempfile.TemporaryDirectory(prefix=".jottune-render-", dir=target.parent) as staging:
+        partial = Path(staging) / ("render." + output_format)
+        encode = encoder(ffmpeg, args, str(partial), output_format, False)
+        run_pipeline([("decoder", decode), ("JotTune spatial filter", spatialize), ("encoder", encode)])
+        # Both paths are on the same filesystem. Link only if the target is still absent.
+        os.link(partial, target)
+
+
+def terminate(_signal, _frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser, args = arguments(sys.argv[1:])
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        execute(args)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"jottune-render: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
