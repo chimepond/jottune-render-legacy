@@ -9,18 +9,25 @@ import json
 import math
 import os
 from pathlib import Path
+import pty
 from queue import Queue
+import select
 import shutil
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
+import time
 import unittest
 from urllib.parse import quote
 import wave
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import confine
+
 CLI = ROOT / "jottune-render"
 RATE = 48000
 LOW, HIGH = 130, 1050
@@ -43,16 +50,18 @@ class RadioRequest(BaseHTTPRequestHandler):
         return super().handle_expect_100()
 
     def do_GET(self):
-        if self.path != "/mono.mp3":
+        if self.path not in self.server.pages:
             self.send_error(404)
             return
         self.server.downloads.put(self.path)
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/mpeg")
-        self.send_header("Content-Length", str(len(self.server.origin)))
+        status, headers, body = self.server.pages[self.path]
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(self.server.origin)
+        self.wfile.write(body)
         self.close_connection = True
 
     def do_PUT(self):
@@ -65,10 +74,16 @@ class RadioRequest(BaseHTTPRequestHandler):
         self.server.uploads.put((self.path, self.headers.get_content_type(), self.rfile.read()))
 
 
+def page(body, media_type="audio/mpeg"):
+    return 200, {"Content-Type": media_type}, body
+
+
 @contextmanager
-def loopback_radio(origin):
+def loopback_radio(origin, **pages):
+    """Serve origin as /mono.mp3 and each extra page as /NAME.mp3."""
     with ThreadingHTTPServer(("127.0.0.1", 0), RadioRequest) as server:
-        server.origin = origin
+        server.pages = {"/mono.mp3": page(origin)}
+        server.pages.update({f"/{name}.mp3": content for name, content in pages.items()})
         server.downloads = Queue()
         server.uploads = Queue()
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -136,14 +151,45 @@ def band_amplitudes(data, frequency, rate):
     return tuple(abs(value) for value in amplitudes)
 
 
-def run_cli(*args, env=None):
+def seconds(data, rate):
+    """Length of the stereo audio in an encoded stream."""
+    pcm = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "s16le", "pipe:1"],
+        input=data, capture_output=True, check=True, timeout=15,
+    ).stdout
+    return len(pcm) / 4 / rate
+
+
+def run_cli(*args, env=None, data=None):
     return subprocess.run(
         [str(CLI), *map(str, args)],
         cwd=ROOT,
         env=env,
+        input=data,
         capture_output=True,
         timeout=25,
     )
+
+
+def run_in_terminal(*args, env=None, stdout=None):
+    """Run the CLI on a terminal and return its status and what the terminal showed."""
+    terminal, stage_side = pty.openpty()
+    try:
+        proc = subprocess.Popen([str(CLI), *map(str, args)], cwd=ROOT, env=env, stdin=stage_side,
+                                stdout=stage_side if stdout is None else stdout, stderr=stage_side)
+        shown = b""
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if select.select([terminal], [], [], 0.1)[0]:
+                shown += os.read(terminal, 4096)
+            elif proc.poll() is not None:
+                break
+        else:
+            proc.kill()
+        return proc.wait(), shown
+    finally:
+        os.close(terminal)
+        os.close(stage_side)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg and FFprobe")
@@ -252,6 +298,133 @@ class CliTests(unittest.TestCase):
             run_cli("convert", self.mono, output_file, "--profile", "keys30").returncode, 0
         )
         self.assertEqual(output_file.read_bytes(), original_bytes)
+
+    def test_encoded_stdin_to_pcm_stdout(self):
+        proc = run_cli("stream", "-", "-", "--format", "pcm", "--route", "amb1",
+                       data=self.mono.read_bytes())
+        self.assert_ok(proc)
+        frames, partial = divmod(len(proc.stdout), 4 * 2)
+        self.assertEqual(partial, 0)
+        self.assertGreater(frames, RATE // 4)
+
+    def test_icecast_host_name_is_resolved_before_the_encoder_starts(self):
+        with loopback_radio(self.mono.read_bytes()) as radio:
+            proc = run_cli(
+                "stream", self.mono, f"icecast://source@localhost:{radio.server_port}/keys30.mp3",
+                env={**os.environ, "JOTTUNE_ICECAST_PASSWORD": TEST_PASSWORD},
+            )
+            self.assert_ok(proc)
+            self.assertEqual(radio.uploads.get(timeout=2)[0], "/keys30.mp3")
+
+    def test_unconfined_run_is_still_available(self):
+        proc = run_cli("stream", self.mono, "-", "--confine", "off")
+        self.assert_ok(proc)
+        self.assertEqual(probe_bytes(proc.stdout)["codec_name"], "mp3")
+
+    def test_stream_server_cannot_send_the_client_to_another_local_service(self):
+        with loopback_radio(self.mono.read_bytes()) as inner:
+            private = f"http://127.0.0.1:{inner.server_port}/mono.mp3"
+            playlist = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n"
+                        f"#EXTINF:10,\n{private}\n#EXT-X-ENDLIST\n").encode()
+            pages = {
+                "playlist": page(playlist, "application/vnd.apple.mpegurl"),
+                "moved": (302, {"Location": private}, b""),
+            }
+            with loopback_radio(self.mono.read_bytes(), **pages) as radio:
+                for name in pages:
+                    with self.subTest(response=name):
+                        proc = run_cli("stream", f"http://127.0.0.1:{radio.server_port}/{name}.mp3", "-")
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertEqual(proc.stdout, b"")
+                        self.assertEqual(radio.downloads.get(timeout=2), f"/{name}.mp3")
+                        self.assertTrue(inner.downloads.empty())
+                self.assertIn(b"refused connection to 127.0.0.1", proc.stderr)
+
+    def test_network_stream_is_read_as_the_named_format_only(self):
+        wav = self.mono.with_suffix(".wav").read_bytes()
+        encodings = {"ogg": ["-c:a", "flac", "-f", "ogg"], "aac": ["-c:a", "aac", "-f", "adts"]}
+        pages = {"wav": page(wav, "audio/mpeg")}
+        for name, options in encodings.items():
+            pages[name] = page(subprocess.run(
+                ["ffmpeg", "-v", "error", "-nostdin", "-i", self.mono, *options, "pipe:1"],
+                capture_output=True, check=True, timeout=15,
+            ).stdout)
+        with loopback_radio(self.mono.read_bytes(), **pages) as radio:
+            for name in pages:
+                url = f"http://127.0.0.1:{radio.server_port}/{name}.mp3"
+                with self.subTest(body=name, read_as="mp3"):
+                    proc = run_cli("stream", url, "-")
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(proc.stdout, b"")
+            for name in encodings:
+                url = f"http://127.0.0.1:{radio.server_port}/{name}.mp3"
+                with self.subTest(body=name, read_as=name):
+                    proc = run_cli("stream", url, "-", "--input-format", name)
+                    self.assert_ok(proc)
+                    self.assertEqual(probe_bytes(proc.stdout)["codec_name"], "mp3")
+
+    def test_local_file_is_read_as_the_named_format_only(self):
+        wav, made = self.mono.with_suffix(".wav"), self.folder / "named-format.wav"
+        refused = run_cli("convert", wav, made, "--input-format", "mp3")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(made.exists())
+        self.assert_ok(run_cli("convert", self.mono, made, "--input-format", "mp3"))
+        self.assertEqual(probe_bytes(made.read_bytes())["codec_name"], "pcm_s16le")
+
+    def test_damaged_frame_does_not_end_a_stream(self):
+        audio = bytearray(self.mono.read_bytes())
+        middle = len(audio) // 2
+        audio[middle:middle + 300] = bytes(300)
+        with loopback_radio(self.mono.read_bytes(), damaged=page(bytes(audio))) as radio:
+            host = f"http://127.0.0.1:{radio.server_port}"
+            whole = run_cli("stream", f"{host}/mono.mp3", "-")
+            damaged = run_cli("stream", f"{host}/damaged.mp3", "-")
+        self.assert_ok(whole)
+        self.assert_ok(damaged)
+        self.assertGreater(seconds(damaged.stdout, 44100), 0.8 * seconds(whole.stdout, 44100))
+
+    def test_audio_is_not_exchanged_with_a_terminal(self):
+        status, shown = run_in_terminal("stream", self.mono, "-")
+        self.assertEqual(status, 1)
+        self.assertIn(b"standard output is a terminal", shown)
+        status, shown = run_in_terminal("stream", "-", "-", stdout=subprocess.DEVNULL)
+        self.assertEqual(status, 1)
+        self.assertIn(b"standard input is a terminal", shown)
+
+    def test_stages_never_hold_the_terminal(self):
+        tools = self.folder / "tools"
+        tools.mkdir()
+        stage = tools / "ffmpeg"
+        stage.write_text(
+            "#!/bin/sh\n"
+            "for stream in 0 1 2; do\n"
+            "  if [ -t $stream ]; then echo \"stream $stream is a terminal\" >&2; fi\n"
+            "done\n"
+            "printf 'title \\033]0;taken\\007 colour \\033[31m done\\n' >&2\n"
+            "exit 3\n")
+        stage.chmod(0o755)
+        env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+        status, shown = run_in_terminal("convert", self.mono, self.folder / "never.mp3",
+                                        "--confine", "off", env=env)
+        self.assertEqual(status, 1)
+        self.assertIn(b"title ?]0;taken? colour ?[31m done", shown)
+        self.assertNotIn(b"is a terminal", shown)
+        self.assertNotIn(b"\x1b", shown)
+        self.assertNotIn(b"\x07", shown)
+        self.assertFalse((self.folder / "never.mp3").exists())
+
+    @unittest.skipUnless(confine.detect()[0], "no confinement backend on this system")
+    def test_decoder_reads_only_the_named_input(self):
+        folder = self.folder / "playlist"
+        folder.mkdir()
+        shutil.copy(self.mono, folder / "other.mp3")
+        playlist = folder / "list.ffconcat"
+        playlist.write_text("ffconcat version 1.0\nfile 'other.mp3'\n")
+        open_run = run_cli("convert", playlist, folder / "open.mp3", "--confine", "off")
+        self.assert_ok(open_run)
+        proc = run_cli("convert", playlist, folder / "confined.mp3")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((folder / "confined.mp3").exists())
 
 
 if __name__ == "__main__":

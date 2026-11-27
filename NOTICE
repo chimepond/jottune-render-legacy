@@ -1,0 +1,13 @@
+JotTune Render
+Copyright (c) 2026 Nenad Micic
+
+JotTune Render is part of Nenad Micic's independent software and digital hobby
+project. Project home: https://www.nmic.app/
+For support, email support@chimepond.com.
+
+The native filter links the spatial renderer of JotTune Synth
+(https://github.com/chimepond/jottune-synth), also Apache-2.0. The LICENSE and
+NOTICE of that repository apply to its sources and to a binary built from them.
+
+FFmpeg runs as a separate program and is not distributed with this project.
+Its licence, and the licences of the codecs it was built with, apply to it.

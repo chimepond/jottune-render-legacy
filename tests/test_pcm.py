@@ -10,6 +10,7 @@ import unittest
 
 
 PCM = Path(__file__).resolve().parents[1] / "build" / "jottune-pcm"
+COUNTER = PCM.with_name("pcm-counter")
 
 
 def run_pcm(data, profile="lin30", route="stereo", gain="55"):
@@ -83,3 +84,26 @@ class NativePcmTests(unittest.TestCase):
                 result = run_pcm(signal, profile=profile, gain="100")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, signal)
+
+    @unittest.skipUnless(COUNTER.is_file(), "make check builds the counter variant")
+    def test_renumbering_the_sample_counter_changes_no_sample(self):
+        signal = bytearray()
+        for index in range(3000):
+            left = (index * 7919) % 40001 - 20000
+            right = round(15000 * math.sin(math.tau * 700 * index / 48000))
+            signal.extend(struct.pack("<hh", left, right))
+
+        def render(route, start):
+            result = subprocess.run([str(COUNTER), "lin30", route, start], input=signal,
+                                    capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        for route, channels in (("stereo", 2), ("binaural", 2), ("amb1", 4), ("amb3", 16)):
+            with self.subTest(route=route):
+                steady = render(route, "0x10000")
+                self.assertEqual(len(steady), 3000 * channels * 2)
+                self.assertTrue(any(steady))
+                # 2**31 is passed after 64 and after 512 frames of the 3000.
+                self.assertEqual(render(route, "0x7FFFFFC0"), steady)
+                self.assertEqual(render(route, "0x7FFFFE00"), steady)

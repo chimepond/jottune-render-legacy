@@ -1,3 +1,13 @@
 /build/
+/reviews/
 __pycache__/
 *.pyc
+.DS_Store
+
+# Rendered and downloaded audio stays out of the repository.
+*.mp3
+*.wav
+*.pcm
+
+# Staging folder of a conversion that was killed before it could clean up.
+.jottune-render-*/

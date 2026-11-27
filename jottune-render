@@ -5,25 +5,39 @@
 """Convert audio files and relay live audio through JotTune's PCM renderer."""
 
 import argparse
+import codecs
+from contextlib import ExitStack, closing
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 from urllib.parse import quote, urlsplit
 
-
 sys.dont_write_bytecode = True
+import confine
+import gate
+
+
 ROOT = Path(__file__).resolve().parent
 PCM = ROOT / "build" / "jottune-pcm"
 ROUTES = {"stereo": 2, "binaural": 2, "amb1": 4, "amb3": 16, "surround714": 12}
 DEFAULT_GAIN = {"stereo": 55, "binaural": 8, "amb1": 30, "amb3": 30, "surround714": 55}
 MP3_RATES = (44100, 48000)
 MP3_BITRATES = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+# Container and the decoders it may use. A network stream is never probed:
+# what the server sends does not choose the parser that reads it.
+INPUT_FORMATS = {"mp3": "mp3float,mp3", "aac": "aac", "ogg": "vorbis,opus,flac"}
+# HTTP client options that only newer FFmpeg releases have.
+NEWER_HTTP_OPTIONS = (("reconnect_max_retries", "5"), ("reconnect_delay_total_max", "15"))
+# Control characters, which a terminal would act on, in a stage's messages.
+CONTROL = {code: "?" for code in (*range(32), *range(127, 160)) if code not in (9, 10)}
 
 
 def profile(value):
@@ -56,6 +70,9 @@ def arguments(argv):
                         help="stdout format: MP3 or raw 48 kHz s16le PCM")
     stream.add_argument("--realtime", action="store_true", help="pace a local file at playback rate")
     for command in (convert, stream):
+        command.add_argument("--input-format", choices=INPUT_FORMATS,
+                             help="read the input as this format only (HTTP(S) default: mp3; "
+                                  "files and stdin are detected unless this is given)")
         command.add_argument("--profile", type=profile, default="keys30",
                              help="keys30 (lin30), other widths in steps of 5, or tanh profiles")
         command.add_argument("--route", choices=ROUTES, default="stereo")
@@ -65,25 +82,48 @@ def arguments(argv):
                              help="MP3 sample rate (PCM processing is at 48 kHz)")
         command.add_argument("--bitrate", type=int, choices=MP3_BITRATES, default=192,
                              help="MP3 bitrate in kb/s")
+        command.add_argument("--confine", choices=confine.MODES, default=confine.DEFAULT,
+                             help="sandbox for the decoder, filter and encoder: require fails "
+                                  "when it cannot be applied, best-effort warns, off disables "
+                                  f"(default {confine.DEFAULT})")
     return parser, parser.parse_args(argv)
 
 
-def decoder(ffmpeg, args):
-    cmd = ffmpeg + ["-xerror"]
-    location = args.input
-    remote = args.command == "stream" and location.startswith(("http://", "https://"))
-    if remote:
-        cmd += [
-            "-protocol_whitelist", "http,https,tls,tcp",
-            "-rw_timeout", "15000000",
-            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
-            "-reconnect_on_http_error", "429,5xx", "-reconnect_delay_max", "5",
-            "-reconnect_max_retries", "5", "-reconnect_delay_total_max", "15",
-            "-probesize", "32768", "-analyzeduration", "1000000",
-        ]
+def is_remote(args):
+    return args.command == "stream" and args.input.startswith(("http://", "https://"))
+
+
+def remote_options(ffmpeg_path, port):
+    """HTTP client options for a stream fetched through the gate on a loopback port."""
+    listing = subprocess.run([ffmpeg_path, "-hide_banner", "-h", "protocol=http"],
+                             capture_output=True, text=True, env=confine.environment()).stdout
+    known = set(re.findall(r"^\s+-(\w+)", listing, re.MULTILINE))
+    options = [
+        "-protocol_whitelist", "http,https,tls,tcp,httpproxy",
+        "-http_proxy", f"http://127.0.0.1:{port}",
+        "-rw_timeout", "15000000", "-icy", "0", "-seekable", "0",
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
+        "-reconnect_on_http_error", "429,5xx", "-reconnect_delay_max", "5",
+    ]
+    for name, value in NEWER_HTTP_OPTIONS:
+        if name in known:
+            options += ["-" + name, value]
+    return options + ["-probesize", "32768", "-analyzeduration", "1000000"]
+
+
+def decoder(ffmpeg, args, port):
+    """Return the command that decodes the input to PCM and the local file it reads."""
+    stream = args.command == "stream"
+    # A relay skips a damaged frame. A conversion stops at the first one.
+    cmd = ffmpeg + ([] if stream else ["-xerror"])
+    location, path = args.input, None
+    forced = args.input_format
+    if is_remote(args):
+        forced = forced or "mp3"
+        cmd += remote_options(ffmpeg[0], port)
         if location.startswith("https://"):
             cmd += ["-tls_verify", "1"]
-    elif args.command == "stream" and location == "-":
+    elif stream and location == "-":
         cmd += ["-protocol_whitelist", "pipe"]
         location = "pipe:0"
     else:
@@ -94,19 +134,35 @@ def decoder(ffmpeg, args):
         cmd += ["-protocol_whitelist", "file"]
         if getattr(args, "realtime", False):
             cmd += ["-re"]
+    if forced:
+        cmd += ["-f", forced, "-codec_whitelist", INPUT_FORMATS[forced]]
     return cmd + [
         "-i", location, "-map", "0:a:0", "-vn", "-sn", "-dn",
         "-af", "aresample=48000:out_chlayout=stereo:center_mix_level=1:rematrix_maxval=1",
         "-c:a", "pcm_s16le", "-f", "s16le", "-flush_packets", "1", "pipe:1",
-    ]
+    ], path
 
 
-def icecast_options(url):
+def listening_address(host, port):
+    """The address of host that accepts connections; a confined encoder resolves no names."""
+    found = [item[4][0] for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    for address in found:
+        try:
+            socket.create_connection((address, port), 2).close()
+            return address
+        except OSError:
+            pass
+    return found[0]
+
+
+def icecast_target(url):
+    """Return the FFmpeg URL, port and options for a local Icecast source mount."""
     target = urlsplit(url)
+    user = target.username or "source"
     if (target.scheme != "icecast" or target.hostname not in ("127.0.0.1", "::1", "localhost")
             or target.password is not None or target.query or target.fragment
             or not re.fullmatch(r"/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.mp3", target.path)
-            or not target.port or not re.fullmatch(r"[a-zA-Z0-9_-]+", target.username or "source")):
+            or not target.port or not re.fullmatch(r"[a-zA-Z0-9_-]+", user)):
         raise ValueError("Icecast target must be a local host, explicit port and separate .mp3 mount")
     password = os.environ.get("JOTTUNE_ICECAST_PASSWORD")
     if not password:
@@ -114,10 +170,13 @@ def icecast_options(url):
     encoded = quote(password, safe="")
     if len(encoded) > 900:
         raise ValueError("Icecast password is too long after URL encoding")
-    return ["-password", encoded, "-content_type", "audio/mpeg", "-rw_timeout", "15000000"]
+    address = listening_address(target.hostname, target.port)
+    host = f"[{address}]" if ":" in address else address
+    options = ["-password", encoded, "-content_type", "audio/mpeg", "-rw_timeout", "15000000"]
+    return f"icecast://{user}@{host}:{target.port}{target.path}", target.port, options
 
 
-def encoder(ffmpeg, args, output, output_format, icecast):
+def encoder(ffmpeg, args, output, output_format, icecast=()):
     # Explicitly suppress automatic speaker assignment for Ambisonic coefficients.
     native_channels = 2 if args.route == "surround714" else ROUTES[args.route]
     layout = "stereo" if native_channels == 2 else f"{native_channels}C"
@@ -142,24 +201,35 @@ def encoder(ffmpeg, args, output, output_format, icecast):
             cmd += ["-metadata", f"comment=Ambisonics order {args.route[-1]}; ACN/SN3D"]
     else:
         cmd += ["-c:a", "pcm_s16le", "-f", "s16le"]
-    cmd += ["-flush_packets", "1"]
-    if icecast:
-        cmd += icecast_options(output)
-    return cmd + ["-y", output]
+    return cmd + ["-flush_packets", "1", *icecast, "-y", output]
 
 
-def run_pipeline(commands):
+def show_messages(stream):
+    """Print what a stage wrote to its error stream, as text and nothing else."""
+    decode = codecs.getincrementaldecoder("utf-8")("replace").decode
+    with stream:
+        for data in iter(lambda: stream.read1(4096), b""):
+            try:
+                sys.stderr.write(decode(data).translate(CONTROL))
+                sys.stderr.flush()
+            except OSError:
+                pass  # nobody is reading; keep draining so the stage does not block
+
+
+def run_pipeline(commands, source, sink):
+    """Run the stages as one pipe from source to sink. No stage holds the terminal."""
     processes = []
+    readers = []
     upstream = None
-    child_env = dict(os.environ)
-    child_env.pop("JOTTUNE_ICECAST_PASSWORD", None)
-    child_env.pop("FFREPORT", None)
+    child_env = confine.environment()
     try:
         for i, (label, command) in enumerate(commands):
-            child = subprocess.Popen(command, stdin=upstream,
-                                     stdout=subprocess.PIPE if i < len(commands) - 1 else None,
-                                     env=child_env)
+            child = subprocess.Popen(command, stdin=source if i == 0 else upstream,
+                                     stdout=subprocess.PIPE if i < len(commands) - 1 else sink,
+                                     stderr=subprocess.PIPE, env=child_env)
             processes.append((label, child))
+            readers.append(Thread(target=show_messages, args=(child.stderr,), daemon=True))
+            readers[-1].start()
             if upstream is not None:
                 upstream.close()
             upstream = child.stdout
@@ -183,50 +253,94 @@ def run_pipeline(commands):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        for reader in readers:
+            reader.join(timeout=1)
+
+
+def publish(partial, target):
+    """Give the finished file its name only if that name is still unused."""
+    if partial.is_symlink() or not partial.is_file():
+        raise RuntimeError("the encoder did not leave a regular file")
+    try:
+        os.link(partial, target, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError:
+        # No hard links on this filesystem (FAT, exFAT, some network shares).
+        with open(target, "xb") as copy:
+            try:
+                with open(partial, "rb") as source:
+                    shutil.copyfileobj(source, copy)
+            except BaseException:
+                os.unlink(target)
+                raise
 
 
 def execute(args):
     ffmpeg_path = shutil.which("ffmpeg")
     if not ffmpeg_path:
-        raise RuntimeError("FFmpeg 8.x with libmp3lame is required")
+        raise RuntimeError("FFmpeg with libmp3lame is required")
     if not PCM.is_file() or not os.access(PCM, os.X_OK):
         raise RuntimeError(f"build the native filter with make -C {ROOT}")
     ffmpeg = [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin"]
-    decode = decoder(ffmpeg, args)
     native_route = "stereo" if args.route == "surround714" else args.route
     spatialize = [str(PCM), args.profile, native_route, str(args.gain or DEFAULT_GAIN[args.route])]
-    if args.command == "stream":
+    stream = args.command == "stream"
+    if stream:
         icecast = args.output.startswith("icecast://")
+        output_format = args.format
         if args.output != "-" and not icecast:
             raise ValueError("stream output must be - or a local icecast:// mount")
+        if args.output == "-" and sys.stdout.isatty():
+            raise ValueError("standard output is a terminal; pipe or redirect the audio")
+        if args.input == "-" and sys.stdin.isatty():
+            raise ValueError("standard input is a terminal; pipe the encoded audio in")
         if args.format == "mp3" and ROUTES[args.route] != 2:
             raise ValueError("MP3 requires stereo or binaural; use --format pcm for multichannel")
         if args.format == "pcm" and icecast:
             raise ValueError("Icecast output requires MP3")
-        if icecast and args.input.startswith(("http://", "https://")):
+        if icecast and is_remote(args):
             source, target = urlsplit(args.input), urlsplit(args.output)
             local = ("127.0.0.1", "::1", "localhost")
             if source.hostname in local and source.port == target.port and source.path == target.path:
                 raise ValueError("use a different Icecast mount from the input source")
-        output = args.output if icecast else "pipe:1"
-        encode = encoder(ffmpeg, args, output, args.format, icecast)
-        run_pipeline([("decoder", decode), ("JotTune spatial filter", spatialize), ("encoder", encode)])
-        return
+    else:
+        target = Path(args.output).absolute()
+        output_format = target.suffix.lower().lstrip(".")
+        if output_format not in ("wav", "mp3"):
+            raise ValueError("output extension must be .wav or .mp3")
+        if output_format == "mp3" and ROUTES[args.route] != 2:
+            raise ValueError("multichannel routes require a WAV output")
+        if os.path.lexists(target):
+            raise FileExistsError(f"output already exists: {target}")
 
-    target = Path(args.output).absolute()
-    output_format = target.suffix.lower().lstrip(".")
-    if output_format not in ("wav", "mp3"):
-        raise ValueError("output extension must be .wav or .mp3")
-    if output_format == "mp3" and ROUTES[args.route] != 2:
-        raise ValueError("multichannel routes require a WAV output")
-    if os.path.lexists(target):
-        raise FileExistsError(f"output already exists: {target}")
-    with tempfile.TemporaryDirectory(prefix=".jottune-render-", dir=target.parent) as staging:
-        partial = Path(staging) / ("render." + output_format)
-        encode = encoder(ffmpeg, args, str(partial), output_format, False)
-        run_pipeline([("decoder", decode), ("JotTune spatial filter", spatialize), ("encoder", encode)])
-        # Both paths are on the same filesystem. Link only if the target is still absent.
-        os.link(partial, target)
+    box = confine.Confinement(args.confine)
+    with ExitStack() as cleanup:
+        ports = []
+        if is_remote(args):
+            # The decoder reaches the network only through this loopback gate.
+            origin = gate.origin_of(args.input)
+            ports = [cleanup.enter_context(closing(gate.Gate(origin))).port]
+        decode, source_file = decoder(ffmpeg, args, ports[0] if ports else None)
+        decode = box.wrap(decode, read=[source_file] if source_file else (), connect=ports)
+        spatialize = box.wrap(spatialize)
+        if not stream:
+            staging = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
+                prefix=".jottune-render-", dir=target.parent))).resolve()
+            partial = staging / ("render." + output_format)
+            encode = box.wrap(encoder(ffmpeg, args, str(partial), output_format), write=[staging])
+        elif icecast:
+            url, port, options = icecast_target(args.output)
+            encode = box.wrap(encoder(ffmpeg, args, url, output_format, options), connect=[port])
+        else:
+            encode = box.wrap(encoder(ffmpeg, args, "pipe:1", output_format))
+        # Only audio on stdin or stdout is passed on, and neither is a terminal.
+        source = None if stream and args.input == "-" else subprocess.DEVNULL
+        sink = None if stream and args.output == "-" else subprocess.DEVNULL
+        run_pipeline([("decoder", decode), ("JotTune spatial filter", spatialize),
+                      ("encoder", encode)], source, sink)
+        if not stream:
+            publish(partial, target)
 
 
 def terminate(_signal, _frame):
