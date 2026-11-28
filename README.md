@@ -1,12 +1,16 @@
 <!-- Copyright (c) 2026 Nenad Micic -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# JotTune Render
+# JotTune Render Legacy
 
 Convert mixed mono or stereo audio to Keys stereo, binaural stereo, an
 Ambisonic field, or a synthetic 7.1.4 speaker mix. The same processor handles
 files and continuous radio streams. It builds against the sibling
 `jottune-synth` checkout and feeds PCM directly to its native
 `sp_field_render_q30` API.
+
+This repository preserves the original C implementation. The `legacy-c` tag
+identifies the source used for Rust PCM parity checks.
+[JotTune Render for Rust](https://github.com/chimepond/jottune-render)
 
 ## Build and convert
 
@@ -20,8 +24,9 @@ repository next to this one. Release 0.1.0 is the tested version. Set
 `SYNTH=/path/to/jottune-synth` for a checkout elsewhere.
 
 ```sh
+git clone https://github.com/chimepond/jottune-render-legacy
 git clone --branch v0.1.0 https://github.com/chimepond/jottune-synth
-cd jottune-render
+cd jottune-render-legacy
 make
 make check
 ./jottune-render convert mono.mp3 keys30.mp3
